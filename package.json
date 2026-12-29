@@ -1,0 +1,14 @@
+{
+  "name": "ecowatch-edge-ai",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "In-Browser Edge AI PWA for Thai Invasive Species Monitoring (GENIUS Olympiad Thailand 2027)",
+  "scripts": {
+    "dev": "node server.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

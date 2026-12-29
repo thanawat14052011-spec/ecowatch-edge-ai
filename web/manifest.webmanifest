@@ -1,0 +1,19 @@
+{
+  "name": "EcoWatch Edge AI · Invasive Species Monitor",
+  "short_name": "EcoWatch AI",
+  "description": "Offline-capable In-Browser Edge AI PWA for monitoring invasive species in Thailand (GENIUS Olympiad Thailand 2027).",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#081511",
+  "theme_color": "#0b1f18",
+  "lang": "th",
+  "icons": [
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
