@@ -1,0 +1,12 @@
+# Used by .github/workflows/train.yml: the versions Colab had in December 2026, in CPU form.
+# The notebook does not need this file, because Colab brings its own PyTorch.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.14.1+cpu
+torchvision==0.29.1+cpu
+timm==1.0.32
+onnx==1.24.0
+onnxruntime==1.32.0
+scikit-learn==1.6.1
+matplotlib==3.10.0
+pillow==13.0.0
+numpy==2.4.6

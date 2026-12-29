@@ -9,6 +9,7 @@ Outputs (saved to ./artifacts/):
   - model_meta.json          : Metadata + real test-set metrics for web/models/
   - benchmark_results.csv    : Comparison across 3 architectures + FP32 vs INT8
   - confusion_matrix.png     : Confusion matrix of the quantized INT8 model on test set
+  - test_predictions.csv     : Its answer for every test photo, for the error analysis
   - checkpoints/<arch>.pt    : Trained weights, saved as soon as each model finishes
 Saved to ./data/:
   - dataset_manifest.csv     : Full provenance & license log for downloaded images
@@ -605,6 +606,12 @@ def main():
         writer.writeheader()
         writer.writerows(rows)
     save_confusion_matrix(y_test, y_pred, labels, args.out_dir / "confusion_matrix.png")
+    with (args.out_dir / "test_predictions.csv").open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["true", "predicted", "confidence", "file", "observation"])
+        for (path, y), pred, confidence in zip(test_items, y_pred, int8_probs.max(axis=1)):
+            url = f"https://www.inaturalist.org/observations/{path.stem.split('_')[0]}"
+            writer.writerow([labels[y], labels[pred], round(float(confidence), 4), path.name, url])
 
     meta = {
         "modelName": f"EcoWatch-{best_arch}-INT8",

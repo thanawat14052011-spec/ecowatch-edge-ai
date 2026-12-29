@@ -1,0 +1,112 @@
+name: Train the model
+
+# Trains on GitHub's own machines (CPU only, free for public repositories), instead of Colab.
+# Start it with "Run workflow" on the Actions tab, or by pushing to the branch "train".
+# It never changes the website: download "ecowatch_artifacts" from the finished run, check the
+# results, then put model_int8.onnx and model_meta.json in web/models/ together.
+on:
+  workflow_dispatch:
+    inputs:
+      images_per_class:
+        description: Photos per species (blackchin tilapia has about 1,000)
+        default: "1000"
+      epochs:
+        description: Epochs
+        default: "12"
+  push:
+    branches: ["train"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: train
+  cancel-in-progress: true
+
+env:
+  IMAGES: ${{ inputs.images_per_class || '1000' }}
+  EPOCHS: ${{ inputs.epochs || '12' }}
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  photos:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Reuse photos from an earlier run
+        uses: actions/cache/restore@v6
+        with:
+          path: data
+          key: photos-${{ env.IMAGES }}-${{ github.run_id }}
+          restore-keys: photos-${{ env.IMAGES }}-
+      - name: Download the photos that are still missing
+        working-directory: colab
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from train_and_quantize import download_inaturalist_dataset
+          download_inaturalist_dataset(Path("../data"), images_per_class=int(os.environ["IMAGES"]))
+          PY
+      - uses: actions/cache/save@v6
+        with:
+          path: data
+          key: photos-${{ env.IMAGES }}-${{ github.run_id }}
+
+  # One machine per architecture. All of them use the same photos and the same split.
+  train:
+    needs: photos
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        arch: [mobilenetv3_small_100, mobilenetv3_large_100, efficientnet_b0]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -q -r colab/requirements.txt
+      - uses: actions/cache/restore@v6
+        with:
+          path: data
+          key: photos-${{ env.IMAGES }}-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - run: python colab/train_and_quantize.py --skip-download --epochs "$EPOCHS" --archs ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: checkpoint-${{ matrix.arch }}
+          path: artifacts/checkpoints
+          if-no-files-found: error
+
+  # The script finds the three checkpoints, so it only compares, quantizes and tests.
+  evaluate:
+    needs: train
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -q -r colab/requirements.txt
+      - uses: actions/cache/restore@v6
+        with:
+          path: data
+          key: photos-${{ env.IMAGES }}-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: checkpoint-*
+          merge-multiple: true
+          path: artifacts/checkpoints
+      - run: python colab/train_and_quantize.py --skip-download --epochs "$EPOCHS"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ecowatch_artifacts
+          path: |
+            artifacts
+            !artifacts/checkpoints
+            data/dataset_manifest.csv
+          if-no-files-found: error
