@@ -108,8 +108,11 @@ export const SPECIES_CATALOG = [
     nameEn: 'Nile tilapia',
     scientificName: 'Oreochromis niloticus',
     marks: ['หางมน มีลายเส้นสีดำพาดขวาง', 'ใต้คางไม่ดำ แก้มกับลำตัวสีใกล้เคียงกัน'],
-    impactTh: 'ปลาต่างถิ่นที่เลี้ยงเป็นปลาเศรษฐกิจ ไม่ใช่ปลาหมอคางดำ',
-    actionTh: 'ไม่ต้องแจ้งเป็นปลาหมอคางดำ แต่ไม่ควรปล่อยลงแหล่งน้ำธรรมชาติ',
+    impactTh: 'ปลาต่างถิ่นที่เลี้ยงเป็นปลาเศรษฐกิจ หน้าตาคล้ายปลาหมอคางดำ',
+    // Never just "no need to report": the model still takes some blackchin tilapia for this fish.
+    actionTh:
+      'ดูใต้คางและหางก่อนเสมอ เพราะระบบยังสับสนสองชนิดนี้ได้ ถ้าใต้คางดำหรือหางไม่มีลาย ' +
+      'ให้แจ้งกรมประมง 0-2562-0600 ว่าอาจเป็นปลาหมอคางดำ ถ้าเป็นปลานิล ไม่ควรปล่อยลงแหล่งน้ำธรรมชาติ',
     photo: { credit: 'renjus box', license: 'CC BY', observation: 275444446 },
   },
   {

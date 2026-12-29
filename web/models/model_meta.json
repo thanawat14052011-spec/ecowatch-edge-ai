@@ -1,0 +1,86 @@
+{
+  "modelName": "EcoWatch-efficientnet_b0-INT8",
+  "modelSha256": "1b77b8227d5d381d711b65c9875e0fd2630d0be256d0b71e4d8baceb2700a2ff",
+  "architecture": "efficientnet_b0",
+  "quantization": "INT8 weights, float activations",
+  "inputSize": 224,
+  "labels": [
+    "blackchin_tilapia",
+    "water_hyacinth",
+    "golden_apple_snail",
+    "giant_sensitive_plant",
+    "sacred_lotus",
+    "water_spinach",
+    "nile_tilapia",
+    "sensitive_plant"
+  ],
+  "confidenceThreshold": 0.65,
+  "trainedAt": "2026-12-29T22:52:54+00:00",
+  "datasetSplit": {
+    "train": 5683,
+    "val": 1108,
+    "test": 1192
+  },
+  "benchmark": {
+    "fp32Accuracy": 0.9069,
+    "fp32MacroF1": 0.9086,
+    "fp32SizeMb": 15.3,
+    "fp32CpuMedianMs": 15.02,
+    "int8Accuracy": 0.9035,
+    "int8MacroF1": 0.9053,
+    "int8SizeMb": 4.08,
+    "int8CpuMedianMs": 24.2,
+    "answeredShare": 0.8708,
+    "answeredAccuracy": 0.9566,
+    "perClass": {
+      "blackchin_tilapia": {
+        "precision": 0.8581,
+        "recall": 0.743,
+        "f1": 0.7964,
+        "testImages": 179
+      },
+      "water_hyacinth": {
+        "precision": 0.9605,
+        "recall": 0.9419,
+        "f1": 0.9511,
+        "testImages": 155
+      },
+      "golden_apple_snail": {
+        "precision": 0.9412,
+        "recall": 0.9524,
+        "f1": 0.9467,
+        "testImages": 168
+      },
+      "giant_sensitive_plant": {
+        "precision": 0.936,
+        "recall": 0.9,
+        "f1": 0.9176,
+        "testImages": 130
+      },
+      "sacred_lotus": {
+        "precision": 0.9653,
+        "recall": 0.9586,
+        "f1": 0.9619,
+        "testImages": 145
+      },
+      "water_spinach": {
+        "precision": 0.971,
+        "recall": 0.9437,
+        "f1": 0.9571,
+        "testImages": 142
+      },
+      "nile_tilapia": {
+        "precision": 0.7055,
+        "recall": 0.8519,
+        "f1": 0.7718,
+        "testImages": 135
+      },
+      "sensitive_plant": {
+        "precision": 0.9172,
+        "recall": 0.9638,
+        "f1": 0.9399,
+        "testImages": 138
+      }
+    }
+  }
+}
