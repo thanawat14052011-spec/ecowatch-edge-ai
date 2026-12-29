@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="th">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ข้อมูลโครงงาน · EcoWatch Edge AI</title>
+    <meta name="description" content="วิธีทำงาน ผลทดสอบโมเดล ความเร็ว และต้นทุนของโครงงาน EcoWatch Edge AI" />
+    <meta name="theme-color" content="#14532d" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+    <link rel="apple-touch-icon" href="./icons/icon-180.png" />
+    <link rel="stylesheet" href="./css/styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">ข้ามไปยังเนื้อหา</a>
+
+    <header class="site-header">
+      <div class="wrap">
+        <a class="brand" href="./index.html">
+          <img src="./icons/icon.svg" alt="" width="48" height="48" />
+          <span>
+            <strong>EcoWatch Edge AI</strong>
+            <span class="brand-sub">ข้อมูลโครงงาน</span>
+          </span>
+        </a>
+      </div>
+    </header>
+    <nav class="site-nav" aria-label="เมนูหลัก">
+      <div class="wrap">
+        <a href="#model">ผลทดสอบ</a>
+        <a href="#cost">ต้นทุน</a>
+        <a href="./index.html">ตรวจภาพ</a>
+      </div>
+    </nav>
+
+    <main id="main" class="wrap prose" tabindex="-1">
+      <h1>ข้อมูลโครงงาน</h1>
+      <p class="lead">
+        โครงงานนักเรียนเพื่อเข้าแข่งขัน GENIUS Olympiad Thailand 2027 สาขา AI
+        ใช้โมเดลจำแนกภาพที่ทำงานในเบราว์เซอร์ ช่วยให้ชุมชนตรวจและบันทึกชนิดพันธุ์ต่างถิ่นรุกรานได้โดยไม่ต้องมีอินเทอร์เน็ต
+      </p>
+
+      <h2>วิธีทำงาน</h2>
+      <p>
+        โมเดลเรียนรู้จากภาพถ่ายใน iNaturalist ที่ผ่านการยืนยันชนิดแล้ว (Research Grade) และเปิดให้ใช้ต่อได้
+        จากนั้นบีบอัดน้ำหนักของโมเดลเป็น INT8 ให้มีขนาดเล็กพอที่จะเก็บไว้ในมือถือ เมื่อผู้ใช้ถ่ายภาพ
+        เบราว์เซอร์จะประมวลผลเองด้วย ONNX Runtime Web ภาพจึงไม่ถูกส่งออกจากเครื่อง
+      </p>
+      <p>
+        หากความมั่นใจต่ำกว่าเกณฑ์ ระบบจะตอบว่ายังระบุชนิดไม่ได้ แทนการเดา
+        แต่ระบบรู้จักเพียง 8 ชนิด ภาพของชนิดอื่นจึงยังอาจได้คำตอบที่ผิด
+      </p>
+
+      <h2 id="model">ผลทดสอบโมเดล</h2>
+      <div id="modelInfo"><p>กำลังโหลดข้อมูลโมเดล</p></div>
+
+      <h2>ความเร็วบนเครื่องนี้</h2>
+      <p>วัดเฉพาะเวลาที่โมเดลใช้ต่อหนึ่งภาพ รัน 20 ครั้งแล้วใช้ค่ากลาง</p>
+      <button id="speedBtn" class="btn btn-secondary" type="button" disabled>วัดความเร็ว</button>
+      <p id="speedText" role="status"></p>
+
+      <h2 id="cost">ต้นทุนเทียบกับการใช้ Cloud API</h2>
+      <p>เปรียบเทียบการประมวลผลในเครื่องของผู้ใช้ กับการส่งภาพไปให้บริการบนเซิร์ฟเวอร์จำแนก ตัวเลขเป็นรายปี</p>
+      <div class="field-pair">
+        <label>ผู้ใช้ต่อเดือน (คน)<input id="usersInput" type="number" min="0" step="100" value="1000" /></label>
+        <label>ภาพต่อคนต่อเดือน<input id="scansInput" type="number" min="0" step="5" value="20" /></label>
+      </div>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">รายการ (ต่อปี)</th>
+              <th scope="col" class="num">Cloud API</th>
+              <th scope="col" class="num">ในเครื่องผู้ใช้</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">ค่าประมวลผล</th>
+              <td id="cloudUsd" class="num"></td>
+              <td id="edgeUsd" class="num"></td>
+            </tr>
+            <tr>
+              <th scope="row">ไฟฟ้า</th>
+              <td id="cloudKwh" class="num"></td>
+              <td id="edgeKwh" class="num"></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p id="savedText" role="status"></p>
+      <h3>ค่าที่ใช้คำนวณ</h3>
+      <ul id="costInputs" class="inputs"></ul>
+
+      <h2>ทดลองไฟล์โมเดล</h2>
+      <p>สำหรับผู้พัฒนา ใช้ตรวจโมเดลที่เพิ่งเทรนก่อนนำขึ้นเว็บไซต์ ไฟล์ไม่ถูกส่งออกจากเครื่อง</p>
+      <form id="tryForm" class="try-form">
+        <label>model_int8.onnx<input id="tryModel" type="file" accept=".onnx" required /></label>
+        <label>model_meta.json<input id="tryMeta" type="file" accept=".json" required /></label>
+        <label>ภาพที่ต้องการทดลอง<input id="tryPhoto" type="file" accept="image/*" required /></label>
+        <button class="btn btn-secondary" type="submit">ทดลอง</button>
+      </form>
+      <div id="tryResult" aria-live="polite"></div>
+
+      <h2>แหล่งข้อมูล</h2>
+      <ul>
+        <li><a href="https://www.inaturalist.org/">iNaturalist</a> ภาพสำหรับเทรนและภาพประกอบ</li>
+        <li>
+          <a href="https://chm-thai.onep.go.th/wp-content/uploads/2023/02/File_List-1_03_070266.pdf"
+            >สผ. ทะเบียนชนิดพันธุ์ต่างถิ่นที่รุกรานแล้ว</a
+          >
+          สถานะของแต่ละชนิด
+        </li>
+        <li>
+          <a href="https://thbif.onep.go.th/">TH-BIF</a> และ
+          <a href="https://rkb.ricethailand.go.th/web/content_page.php?code=A-ZTO32CGY39">กรมการข้าว</a>
+          ลักษณะของพืชและหอยเชอรี่
+        </li>
+        <li>
+          <a href="https://www4.fisheries.go.th/index.php/dof/news_local/1210/223874">กรมประมง</a>
+          ความต่างของปลาหมอคางดำกับปลานิล
+        </li>
+        <li><a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> แผนที่</li>
+        <li>
+          <a href="https://github.com/thanawat14052011-spec/ecowatch-edge-ai">ซอร์สโค้ดของโครงงานบน GitHub</a>
+        </li>
+      </ul>
+    </main>
+
+    <footer class="site-footer">
+      <div class="wrap">
+        <p>โครงงานนักเรียน ไม่ใช่เว็บไซต์ของหน่วยงานราชการ</p>
+        <p><a href="./index.html">กลับไปหน้าตรวจภาพ</a></p>
+      </div>
+    </footer>
+
+    <div id="toast" class="toast" role="status" hidden></div>
+
+    <script
+      src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.wasm.min.js"
+      integrity="sha384-6hgW9I+eQKl5CrHLstudPd4L3E2eTYHm+qNKvf4pI+RZnfBJILOHAiaalHV+trgG"
+      crossorigin="anonymous"
+      defer
+    ></script>
+    <script type="module" src="./js/project.js"></script>
+  </body>
+</html>

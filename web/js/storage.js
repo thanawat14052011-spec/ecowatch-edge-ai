@@ -18,6 +18,8 @@ function openDB() {
 }
 
 export function validateCoordinates(lat, lng) {
+  // Number('') and Number(null) are 0, which would turn "not filled in" into a real place at sea.
+  if ([lat, lng].some((v) => v === null || String(v).trim() === '')) return false;
   const nLat = Number(lat);
   const nLng = Number(lng);
   if (!Number.isFinite(nLat) || !Number.isFinite(nLng)) return false;
@@ -160,5 +162,6 @@ export function buildCSV(records) {
   for (const r of records || []) {
     lines.push(headers.map((h) => escapeCsvCell(r[h])).join(','));
   }
-  return lines.join('\n');
+  // Excel only reads Thai text correctly when a CSV file starts with a byte-order mark.
+  return '\uFEFF' + lines.join('\n');
 }

@@ -3,203 +3,179 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#0b1f18" />
-    <title>EcoWatch Edge AI · ระบบเฝ้าระวังชนิดพันธุ์รุกรานออฟไลน์ (ThGO-2027)</title>
+    <title>ตรวจภาพ · EcoWatch Edge AI</title>
+    <meta
+      name="description"
+      content="ถ่ายภาพปลา หอย หรือพืชในแหล่งน้ำ เพื่อตรวจว่าเป็นชนิดพันธุ์ต่างถิ่นรุกรานหรือไม่ ใช้ได้แม้ไม่มีอินเทอร์เน็ต"
+    />
+    <meta name="theme-color" content="#14532d" />
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+    <link rel="apple-touch-icon" href="./icons/icon-180.png" />
     <link
       rel="stylesheet"
       href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H"
+      crossorigin="anonymous"
     />
     <link rel="stylesheet" href="./css/styles.css" />
   </head>
   <body>
-    <header class="topbar">
-      <div class="brand">
-        <img src="./icons/icon.svg" alt="EcoWatch" class="brand-icon" />
-        <div>
-          <h1>EcoWatch Edge AI</h1>
-          <p class="subtitle">In-Browser Offline Invasive Species Monitor · ThGO-2027</p>
-        </div>
-      </div>
-      <div class="status-group">
-        <span id="networkPill" class="pill pill-ok">Online</span>
-        <span id="modelStatusPill" class="pill pill-warn">กำลังเตรียมระบบ...</span>
-        <button id="installPwaBtn" class="btn btn-accent btn-sm hidden">ติดตั้งแอป (PWA)</button>
+    <a class="skip-link" href="#main">ข้ามไปยังเนื้อหา</a>
+
+    <header class="site-header">
+      <div class="wrap">
+        <a class="brand" href="#scan">
+          <img src="./icons/icon.svg" alt="" width="48" height="48" />
+          <span>
+            <strong>ระบบจำแนกชนิดพันธุ์ต่างถิ่นรุกรานในแหล่งน้ำ</strong>
+            <span class="brand-sub">EcoWatch Edge AI</span>
+          </span>
+        </a>
+        <button id="installBtn" class="btn btn-secondary btn-small" type="button" hidden>ติดตั้งลงเครื่อง</button>
       </div>
     </header>
-
-    <nav class="tabs">
-      <button class="tab-btn active" data-tab="tab-scan">สแกนภาคสนาม</button>
-      <button class="tab-btn" data-tab="tab-map">แผนที่ชุมชน (<span id="sightingCount">0</span>)</button>
-      <button class="tab-btn" data-tab="tab-bench">Benchmark &amp; ต้นทุน</button>
+    <nav class="site-nav" aria-label="เมนูหลัก">
+      <div class="wrap">
+        <a href="#scan" aria-current="page">ตรวจภาพ</a>
+        <a href="#map">จุดที่พบ</a>
+        <a href="#species">ชนิดพันธุ์</a>
+      </div>
     </nav>
 
-    <div id="toastMsg" class="toast hidden" role="status"></div>
+    <main id="main" class="wrap" tabindex="-1">
+      <section data-view="scan">
+        <h1>ตรวจภาพ</h1>
+        <p class="lead">
+          ถ่ายภาพปลา หอย หรือพืชที่พบในแหล่งน้ำ ระบบจะจำแนกชนิดและบอกว่าเป็นชนิดพันธุ์ต่างถิ่นรุกรานหรือไม่
+          การวิเคราะห์ทำในเครื่องของคุณ ภาพไม่ถูกส่งออกไปที่ใด
+        </p>
 
-    <main class="container">
-      <!-- TAB 1: SCANNER -->
-      <section id="tab-scan" class="tab-panel active">
-        <div id="modelGateNotice" class="card card-warn hidden">
-          <h2>ยังไม่ได้วางไฟล์โมเดลที่เทรนแล้ว</h2>
-          <p id="modelGateText"></p>
-          <div class="local-loader">
-            <label class="file-chip">
-              เลือกไฟล์โมเดล (.onnx)
-              <input id="localOnnxInput" type="file" accept=".onnx" />
-            </label>
-            <label class="file-chip">
-              model_meta.json (ถ้ามี)
-              <input id="localMetaInput" type="file" accept=".json" />
-            </label>
-            <button id="loadLocalModelBtn" class="btn btn-accent btn-sm">โหลดโมเดลจากเครื่อง</button>
-          </div>
+        <div id="modelNotice" class="notice notice-uncertain" hidden>
+          <svg class="icon" aria-hidden="true"><use href="./icons/ui.svg#info" /></svg>
+          <p id="modelNoticeText"></p>
         </div>
 
-        <div class="grid-2">
-          <div class="card">
-            <h2>1. ถ่ายภาพหรืออัปโหลดตัวอย่าง</h2>
-            <div class="preview-stage">
-              <video id="cameraVideo" class="hidden" playsinline muted></video>
-              <img id="previewImg" class="hidden" alt="Preview" />
-              <div id="previewPlaceholder" class="placeholder">
-                เปิดกล้องมือถือหรือเลือกรูปภาพชนิดพันธุ์ที่พบในพื้นที่
-              </div>
+        <div class="scan-layout">
+          <div>
+            <div class="stage">
+              <p id="placeholder">จัดให้ปลา หอย หรือพืช<br />อยู่กลางกรอบ</p>
+              <video id="video" playsinline muted hidden></video>
+              <canvas id="photo" width="640" height="640" role="img" aria-label="ภาพที่ตรวจ" hidden></canvas>
             </div>
-            <div class="action-row">
-              <button id="startCamBtn" class="btn btn-secondary">เปิดกล้อง</button>
-              <button id="stopCamBtn" class="btn btn-ghost hidden">ปิดกล้อง</button>
+            <div id="idleActions" class="actions">
+              <button id="openCameraBtn" class="btn btn-primary" type="button">
+                <svg class="icon" aria-hidden="true"><use href="./icons/ui.svg#camera" /></svg>
+                เปิดกล้อง
+              </button>
               <label class="btn btn-secondary">
+                <svg class="icon" aria-hidden="true"><use href="./icons/ui.svg#image" /></svg>
                 เลือกรูปภาพ
-                <input id="imageInput" type="file" accept="image/*" hidden />
+                <input id="fileInput" class="visually-hidden" type="file" accept="image/*" />
               </label>
             </div>
-            <button id="scanBtn" class="btn btn-primary btn-block" disabled>
-              สแกนด้วย Edge AI (ในเบราว์เซอร์)
+            <div id="cameraActions" class="actions" hidden>
+              <button id="shutterBtn" class="btn btn-primary" type="button">
+                <svg class="icon" aria-hidden="true"><use href="./icons/ui.svg#camera" /></svg>
+                ถ่ายภาพ
+              </button>
+              <button id="closeCameraBtn" class="btn btn-secondary" type="button">ปิดกล้อง</button>
+            </div>
+            <p id="readyText" class="hint" role="status"></p>
+          </div>
+
+          <div>
+            <div id="result" aria-live="polite">
+              <h2>ชนิดที่ระบบจำแนกได้</h2>
+              <ul id="speciesThumbs" class="thumbs"></ul>
+              <p class="hint">ระบบรู้จักเพียง 8 ชนิดนี้ หากเป็นชนิดอื่น คำตอบจะผิดหรือไม่แน่ใจ</p>
+            </div>
+
+            <form id="saveForm" class="save-form" novalidate hidden>
+              <h2>บันทึกจุดที่พบ</h2>
+              <button id="gpsBtn" class="btn btn-secondary" type="button">
+                <svg class="icon" aria-hidden="true"><use href="./icons/ui.svg#locate-fixed" /></svg>
+                ใช้ตำแหน่งปัจจุบัน
+              </button>
+              <div class="field-pair">
+                <label>ละติจูด<input id="latInput" type="number" step="any" placeholder="13.7563" /></label>
+                <label>ลองจิจูด<input id="lngInput" type="number" step="any" placeholder="100.5018" /></label>
+              </div>
+              <label>
+                หมายเหตุ (ไม่บังคับ)
+                <input id="noteInput" type="text" maxlength="300" placeholder="เช่น คลองหน้าโรงเรียน พบเป็นกลุ่มใหญ่" />
+              </label>
+              <p id="saveError" class="field-error" role="alert"></p>
+              <button class="btn btn-primary" type="submit">บันทึกลงเครื่องนี้</button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <section data-view="map" hidden>
+        <h1>จุดที่พบ</h1>
+        <p class="lead">
+          จุดที่บันทึกไว้ในเครื่องนี้เท่านั้น ไม่ได้ส่งขึ้นเซิร์ฟเวอร์
+          หากต้องการรวมกับข้อมูลของผู้อื่น ให้ส่งออกเป็นไฟล์
+        </p>
+        <div id="mapCanvas" class="map" role="region" aria-label="แผนที่จุดที่พบ"></div>
+        <p id="mapNote" class="hint">
+          เมื่อไม่มีอินเทอร์เน็ต แผนที่จะแสดงเฉพาะบริเวณที่เคยเปิดดู ส่วนจุดที่บันทึกไว้แสดงครบเสมอ
+        </p>
+        <div class="list-head">
+          <h2 id="sightingCount"></h2>
+          <div id="exportActions" class="actions">
+            <button id="exportCsvBtn" class="btn btn-secondary btn-small" type="button">
+              <svg class="icon" aria-hidden="true"><use href="./icons/ui.svg#download" /></svg>
+              CSV สำหรับ Excel
+            </button>
+            <button id="exportGeoJsonBtn" class="btn btn-secondary btn-small" type="button">
+              <svg class="icon" aria-hidden="true"><use href="./icons/ui.svg#download" /></svg>
+              GeoJSON สำหรับแผนที่
             </button>
           </div>
-
-          <div class="card">
-            <h2>2. ผลการวิเคราะห์และบันทึกพิกัด</h2>
-            <div id="resultCard" class="hidden">
-              <div class="result-top">
-                <span id="resultBadge" class="badge"></span>
-                <h3 id="resultSpecies"></h3>
-                <div id="resultSci" class="muted italic"></div>
-                <div id="resultMeta" class="small muted"></div>
-              </div>
-
-              <div id="topKBars" class="prob-list"></div>
-
-              <div class="info-box">
-                <div><strong>ผลกระทบเชิงนิเวศ:</strong> <span id="resultImpact"></span></div>
-                <div><strong>ข้อแนะนำภาคสนาม:</strong> <span id="resultAction"></span></div>
-              </div>
-
-              <div class="gps-box">
-                <h3>ปักหมุดแผนที่ชุมชน (บันทึกออฟไลน์ได้)</h3>
-                <div class="gps-row">
-                  <input id="latInput" type="number" step="0.000001" placeholder="ละติจูด (เช่น 13.7563)" />
-                  <input id="lngInput" type="number" step="0.000001" placeholder="ลองจิจูด (เช่น 100.5018)" />
-                  <button id="gpsBtn" class="btn btn-secondary btn-sm" type="button">ดึง GPS</button>
-                </div>
-                <input id="noteInput" type="text" maxlength="300" placeholder="บันทึกเพิ่มเติม เช่น คลองหน้าโรงเรียน, พบเป็นกลุ่มใหญ่" />
-                <button id="saveSightingBtn" class="btn btn-accent btn-block" type="button">
-                  บันทึกพิกัดลงเครื่อง (Offline-safe)
-                </button>
-              </div>
-            </div>
-            <p class="muted small">
-              ชนิดพันธุ์ที่รองรับในชุดข้อมูลตั้งต้น (6 คลาสจาก iNaturalist):
-            </p>
-            <ul id="speciesRefList" class="species-ref-list"></ul>
-          </div>
         </div>
+        <ul id="sightingList" class="sightings"></ul>
       </section>
 
-      <!-- TAB 2: CITIZEN SCIENCE MAP -->
-      <section id="tab-map" class="tab-panel">
-        <div class="card">
-          <div class="row-between">
-            <div>
-              <h2>แผนที่จุดพบชนิดพันธุ์รุกรานของชุมชน</h2>
-              <p class="muted small">เก็บข้อมูลใน IndexedDB บนเครื่อง ส่งออกเป็น GeoJSON/CSV เพื่อนำไปทำกราฟและรายงานวิจัยได้ทันที</p>
-            </div>
-            <div class="action-row">
-              <button id="exportGeoJsonBtn" class="btn btn-secondary btn-sm">Export GeoJSON</button>
-              <button id="exportCsvBtn" class="btn btn-secondary btn-sm">Export CSV</button>
-            </div>
-          </div>
-          <div id="mapCanvas" class="map-canvas"></div>
-          <ul id="sightingList" class="sighting-list"></ul>
-        </div>
-      </section>
-
-      <!-- TAB 3: BENCHMARK & COST ANALYSIS -->
-      <section id="tab-bench" class="tab-panel">
-        <div class="card">
-          <h2>ประสิทธิภาพโมเดลที่วัดจริงบนเบราว์เซอร์นี้</h2>
-          <div class="stat-grid">
-            <div class="stat-card">
-              <div class="stat-label">Execution Provider</div>
-              <div id="bmProvider" class="stat-val">-</div>
-            </div>
-            <div class="stat-card">
-              <div class="stat-label">Active Model</div>
-              <div id="bmModelName" class="stat-val">-</div>
-            </div>
-            <div class="stat-card">
-              <div class="stat-label">Model File Size</div>
-              <div id="bmModelSize" class="stat-val">-</div>
-            </div>
-            <div class="stat-card">
-              <div class="stat-label">Load Time / Last Inference</div>
-              <div class="stat-val"><span id="bmLoadMs">-</span> / <span id="bmInferMs">-</span></div>
-            </div>
-          </div>
-          <h3 class="mt">ผลทดสอบจาก Test Set (Colab Export)</h3>
-          <div id="colabMetricsBox"></div>
-        </div>
-
-        <div class="card">
-          <h2>Cost &amp; Green AI Analysis (Cloud API vs In-Browser Edge AI)</h2>
-          <p class="muted small">
-            เครื่องมือประเมินต้นทุนและคาร์บอนตามเกณฑ์ Cost Analysis ของ GENIUS AI (อ้างอิงค่าบริการ Vision API เฉลี่ย $1.50/1,000 ครั้ง และค่าแฟกเตอร์ไฟฟ้าไทย 0.4999 kgCO2e/kWh)
-          </p>
-          <div class="slider-grid">
-            <label>
-              จำนวนผู้ใช้งานต่อเดือน: <strong id="calcUsersVal">1,000</strong> คน
-              <input id="calcUsers" type="range" min="100" max="20000" step="100" value="1000" />
-            </label>
-            <label>
-              จำนวนครั้งสแกนต่อคน/เดือน: <strong id="calcScansVal">20</strong> ครั้ง
-              <input id="calcScans" type="range" min="5" max="100" step="5" value="20" />
-            </label>
-          </div>
-          <div class="stat-grid mt">
-            <div class="stat-card">
-              <div class="stat-label">จำนวนสแกนรวม/เดือน</div>
-              <div id="calcTotalScans" class="stat-val">-</div>
-            </div>
-            <div class="stat-card">
-              <div class="stat-label">ต้นทุน Cloud GPU API</div>
-              <div id="calcCloudUsd" class="stat-val text-danger">-</div>
-            </div>
-            <div class="stat-card">
-              <div class="stat-label">ต้นทุนเซิร์ฟเวอร์ Edge PWA</div>
-              <div id="calcEdgeUsd" class="stat-val text-safe">-</div>
-            </div>
-            <div class="stat-card">
-              <div class="stat-label">คาร์บอนเซิร์ฟเวอร์ที่ประหยัดได้</div>
-              <div id="calcCo2Saved" class="stat-val text-safe">-</div>
-            </div>
-          </div>
-        </div>
+      <section data-view="species" hidden>
+        <h1>ชนิดพันธุ์</h1>
+        <p class="lead">จุดสังเกตของทั้ง 8 ชนิด ใช้ตรวจซ้ำก่อนแจ้งหรือกำจัด</p>
+        <div id="speciesGuide"></div>
+        <p class="hint">
+          ภาพจาก iNaturalist ตัดขอบและย่อขนาดแล้ว สถานะชนิดพันธุ์อ้างอิง
+          <a href="https://chm-thai.onep.go.th/wp-content/uploads/2023/02/File_List-1_03_070266.pdf"
+            >ทะเบียนชนิดพันธุ์ต่างถิ่นที่รุกรานแล้วของ สผ.</a
+          >
+          (มติคณะรัฐมนตรี 20 กุมภาพันธ์ 2561) ซึ่งมีปลานิลและไมยราบอยู่ในทะเบียนด้วย
+        </p>
       </section>
     </main>
 
-    <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.webgpu.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+    <footer class="site-footer">
+      <div class="wrap">
+        <p>
+          โครงงานนักเรียนเพื่อเข้าแข่งขัน GENIUS Olympiad Thailand 2027 สาขา AI
+          ไม่ใช่เว็บไซต์ของหน่วยงานราชการ
+        </p>
+        <p><a href="./project.html">ข้อมูลโครงงาน ผลทดสอบโมเดล และต้นทุน</a></p>
+      </div>
+    </footer>
+
+    <div id="toast" class="toast" role="status" hidden></div>
+
+    <script
+      src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.wasm.min.js"
+      integrity="sha384-6hgW9I+eQKl5CrHLstudPd4L3E2eTYHm+qNKvf4pI+RZnfBJILOHAiaalHV+trgG"
+      crossorigin="anonymous"
+      defer
+    ></script>
+    <script
+      src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"
+      integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH"
+      crossorigin="anonymous"
+      defer
+    ></script>
     <script type="module" src="./js/app.js"></script>
   </body>
 </html>

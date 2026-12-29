@@ -3,8 +3,9 @@ import { IMAGENET_MEAN, IMAGENET_STD, MODEL_INPUT_SIZE } from './species-config.
 /**
  * Converts RGBA pixel buffer (Uint8ClampedArray / Uint8Array of width * height * 4)
  * into ImageNet-normalized NCHW Float32Array [1, 3, targetSize, targetSize]
- * using center-crop + nearest/bilinear sampling so preprocessing stays deterministic
- * across both browser Canvas and Node unit tests.
+ * using center-crop + nearest sampling so preprocessing stays deterministic across both
+ * browser Canvas and Node unit tests. The training script's eval transform must show the
+ * model the same area: the whole centre square.
  */
 export function preprocessRGBA(rgba, width, height, targetSize = MODEL_INPUT_SIZE) {
   if (!rgba || typeof rgba.length !== 'number') {
@@ -73,6 +74,7 @@ export function extractCanvasRGBA(sourceElement, targetSize = MODEL_INPUT_SIZE) 
   canvas.width = targetSize;
   canvas.height = targetSize;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingQuality = 'high'; // large phone photos shrink about 15 times
   ctx.drawImage(sourceElement, sx, sy, cropSide, cropSide, 0, 0, targetSize, targetSize);
 
   const imageData = ctx.getImageData(0, 0, targetSize, targetSize);

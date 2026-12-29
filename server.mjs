@@ -18,9 +18,17 @@ const MIME_TYPES = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
+  '.woff2': 'font/woff2',
   '.wasm': 'application/wasm',
   '.onnx': 'application/octet-stream',
 };
+
+/** Changes whenever a file in the folder changes, like the build ID that GitHub Actions writes. */
+async function buildId(dir) {
+  const files = await fs.readdir(dir, { recursive: true });
+  const times = await Promise.all(files.map(async (f) => (await fs.stat(path.join(dir, f))).mtimeMs));
+  return `dev-${Math.max(...times)}`;
+}
 
 export function createStaticServer(rootDir = WEB_ROOT) {
   const resolvedRoot = path.resolve(rootDir);
@@ -42,7 +50,10 @@ export function createStaticServer(rootDir = WEB_ROOT) {
       const filePath = stat.isDirectory() ? path.join(targetPath, 'index.html') : targetPath;
       const ext = path.extname(filePath).toLowerCase();
       const mime = MIME_TYPES[ext] || 'application/octet-stream';
-      const body = await fs.readFile(filePath);
+      let body = await fs.readFile(filePath);
+      if (relPath === '/sw.js') {
+        body = Buffer.from(body.toString().replaceAll('__BUILD__', await buildId(resolvedRoot)));
+      }
 
       const headers = {
         'Content-Type': mime,

@@ -5,36 +5,56 @@ Designed for Google Colab (Free T4 GPU) for GENIUS Olympiad Thailand 2027 (ThGO-
 
 Outputs (saved to ./artifacts/):
   - model_fp32.onnx          : Best architecture exported in FP32 (opset 17)
-  - model_int8.onnx          : Static QDQ INT8 quantized model for ONNX Runtime Web
+  - model_int8.onnx          : The better of two INT8 versions, for ONNX Runtime Web
   - model_meta.json          : Metadata + real test-set metrics for web/models/
   - benchmark_results.csv    : Comparison across 3 architectures + FP32 vs INT8
   - confusion_matrix.png     : Confusion matrix of the quantized INT8 model on test set
+  - checkpoints/<arch>.pt    : Trained weights, saved as soon as each model finishes
+Saved to ./data/:
   - dataset_manifest.csv     : Full provenance & license log for downloaded images
+
+How the three data splits are used (keep it this way, or the reported score is not honest):
+  train : fit the weights, and calibrate the INT8 ranges
+  val   : pick the best epoch, the best architecture and the better INT8 version
+  test  : reported numbers only, never used to choose anything
+Photos by the same observer always stay in the same split, because one person often
+uploads several near-identical photos of the same plant or fish on the same day.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
-import os
 import random
+import shutil
+import tempfile
 import time
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Sequence, Tuple
 
-# Verified against https://api.inaturalist.org/v1/taxa on 2026-12-29
+# Taxon IDs checked against https://api.inaturalist.org/v1/taxa on 2026-12-29.
+# The order here is the model's output order and must match web/js/species-config.js
+# (tests/core.test.mjs compares the two files).
 SPECIES_SPECS = [
     {"id": "blackchin_tilapia", "taxon_id": 230431, "sci": "Sarotherodon melanotheron"},
     {"id": "water_hyacinth", "taxon_id": 962637, "sci": "Pontederia crassipes"},
-    {"id": "golden_apple_snail", "taxon_id": 1663458, "sci": "Pomacea canaliculata"},
+    # 1663458 is a species complex on purpose: P. canaliculata and P. maculata both occur
+    # in Thailand and cannot be told apart reliably from a photo.
+    {"id": "golden_apple_snail", "taxon_id": 1663458, "sci": "Pomacea canaliculata complex"},
     {"id": "giant_sensitive_plant", "taxon_id": 47445, "sci": "Mimosa pigra"},
     {"id": "sacred_lotus", "taxon_id": 82814, "sci": "Nelumbo nucifera"},
     {"id": "water_spinach", "taxon_id": 164077, "sci": "Ipomoea aquatica"},
+    # Look-alikes, so that a Nile tilapia is not forced into "blackchin tilapia"
+    # and a common sensitive plant is not forced into "giant sensitive plant".
+    {"id": "nile_tilapia", "taxon_id": 121324, "sci": "Oreochromis niloticus"},
+    {"id": "sensitive_plant", "taxon_id": 51921, "sci": "Mimosa pudica"},
 ]
 
 ARCHITECTURES = [
@@ -46,397 +66,410 @@ ARCHITECTURES = [
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 INPUT_SIZE = 224
+CONFIDENCE_THRESHOLD = 0.65
+
+HTTP_HEADERS = {"User-Agent": "EcoWatch-ThGO2027-StudentResearch/1.0"}
+PHOTO_LICENSES = "cc0,cc-by,cc-by-sa,cc-by-nc,cc-by-nc-sa"
+MANIFEST_FIELDS = [
+    "class_id",
+    "taxon_id",
+    "taxon_name",
+    "observation_id",
+    "observer_id",
+    "observed_on",
+    "license",
+    "attribution",
+    "file",
+]
+
+Item = Tuple[Path, int]
+
+
+def http_get(url: str, timeout: int = 30, attempts: int = 4) -> bytes:
+    """GET with retries, so one dropped connection does not end the whole run."""
+    for attempt in range(1, attempts + 1):
+        try:
+            req = urllib.request.Request(url, headers=HTTP_HEADERS)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except Exception:
+            if attempt == attempts:
+                raise
+            time.sleep(2**attempt)
+    raise AssertionError("unreachable")
+
+
+def read_manifest(data_dir: Path) -> List[Dict[str, str]]:
+    """Rows of dataset_manifest.csv whose image file is really on disk."""
+    path = data_dir / "dataset_manifest.csv"
+    if not path.exists():
+        return []
+    with path.open(newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        if reader.fieldnames != MANIFEST_FIELDS:
+            raise RuntimeError(
+                f"{path} was written by an older version of this script. "
+                f"Delete the folder '{data_dir}' and run again."
+            )
+        rows = {row["file"]: row for row in reader if (data_dir / row["file"]).exists()}
+        return list(rows.values())
 
 
 def download_inaturalist_dataset(
     data_dir: Path,
     images_per_class: int = 250,
-    delay_sec: float = 0.25,
-) -> Path:
-    """Downloads CC-licensed Research-Grade photos from iNaturalist with attribution manifest."""
+    workers: int = 4,
+) -> None:
+    """Downloads CC-licensed Research-Grade photos from iNaturalist.
+
+    Each photo is logged in dataset_manifest.csv as soon as it is saved, so an interrupted
+    run can be started again without losing the license and attribution records.
+    """
     raw_dir = data_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = data_dir / "dataset_manifest.csv"
 
-    rows = []
-    headers = {"User-Agent": "EcoWatch-ThGO2027-StudentResearch/1.0"}
+    done: Dict[str, set] = defaultdict(set)
+    for row in read_manifest(data_dir):
+        done[row["class_id"]].add(row["observation_id"])
 
-    for spec in SPECIES_SPECS:
-        cls_dir = raw_dir / spec["id"]
-        cls_dir.mkdir(parents=True, exist_ok=True)
+    is_new = not manifest_path.exists()
+    with manifest_path.open("a", newline="", encoding="utf-8") as f, ThreadPoolExecutor(workers) as pool:
+        writer = csv.DictWriter(f, fieldnames=MANIFEST_FIELDS)
+        if is_new:
+            writer.writeheader()
 
-        existing = list(cls_dir.glob("*.jpg"))
-        if len(existing) >= images_per_class:
-            print(f"[SKIP] {spec['id']}: already has {len(existing)} images")
-            continue
+        for spec in SPECIES_SPECS:
+            seen = done[spec["id"]]
+            (raw_dir / spec["id"]).mkdir(exist_ok=True)
+            page = 1
 
-        downloaded = len(existing)
-        page = 1
-        seen_obs = {p.stem.split("_")[0] for p in existing}
-
-        while downloaded < images_per_class and page <= 25:
-            params = urllib.parse.urlencode(
-                {
-                    "taxon_id": spec["taxon_id"],
-                    "quality_grade": "research",
-                    "photos": "true",
-                    "photo_license": "cc0,cc-by,cc-by-sa,cc-by-nc,cc-by-nc-sa",
-                    "per_page": 100,
-                    "page": page,
-                    "order_by": "votes",
-                }
-            )
-            url = f"https://api.inaturalist.org/v1/observations?{params}"
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-
-            results = payload.get("results", [])
-            if not results:
-                break
-
-            for obs in results:
-                if downloaded >= images_per_class:
+            while len(seen) < images_per_class and page <= 25:
+                params = urllib.parse.urlencode(
+                    {
+                        "taxon_id": spec["taxon_id"],
+                        "quality_grade": "research",
+                        "photos": "true",
+                        "photo_license": PHOTO_LICENSES,
+                        "per_page": 100,
+                        "page": page,
+                        "order_by": "votes",
+                    }
+                )
+                payload = json.loads(http_get(f"https://api.inaturalist.org/v1/observations?{params}"))
+                observations = payload.get("results", [])
+                if not observations:
                     break
-                obs_id = str(obs.get("id"))
-                if obs_id in seen_obs:
-                    continue
-                photos = obs.get("photos") or []
-                if not photos:
-                    continue
-                photo = photos[0]
-                photo_url = (photo.get("url") or "").replace("square", "medium")
-                if not photo_url:
-                    continue
 
-                out_file = cls_dir / f"{obs_id}_{photo.get('id')}.jpg"
-                try:
-                    img_req = urllib.request.Request(photo_url, headers=headers)
-                    with urllib.request.urlopen(img_req, timeout=15) as r:
-                        out_file.write_bytes(r.read())
-                    seen_obs.add(obs_id)
-                    downloaded += 1
-                    rows.append(
-                        {
-                            "class_id": spec["id"],
-                            "taxon_id": spec["taxon_id"],
-                            "observation_id": obs_id,
-                            "license": photo.get("license_code", ""),
-                            "attribution": photo.get("attribution", ""),
-                            "file": str(out_file.relative_to(data_dir)),
-                        }
-                    )
-                except Exception:
-                    if out_file.exists():
-                        out_file.unlink()
-                time.sleep(delay_sec)
+                jobs = []
+                for obs in observations:
+                    if len(seen) + len(jobs) >= images_per_class:
+                        break
+                    obs_id = str(obs["id"])
+                    photo = (obs.get("photos") or [{}])[0]
+                    # The search matches an observation if ANY of its photos is CC-licensed,
+                    # so the licence of the photo we take is checked again here.
+                    if obs_id in seen or not photo.get("url") or not photo.get("license_code"):
+                        continue
+                    file = raw_dir / spec["id"] / f"{obs_id}_{photo['id']}.jpg"
+                    row = {
+                        "class_id": spec["id"],
+                        "taxon_id": spec["taxon_id"],
+                        "taxon_name": (obs.get("taxon") or {}).get("name", ""),
+                        "observation_id": obs_id,
+                        "observer_id": (obs.get("user") or {}).get("id", f"obs{obs_id}"),
+                        "observed_on": obs.get("observed_on") or "",
+                        "license": photo["license_code"],
+                        "attribution": photo.get("attribution", ""),
+                        "file": file.relative_to(data_dir).as_posix(),
+                    }
+                    jobs.append((photo["url"].replace("square", "medium"), file, row))
 
-            page += 1
-            print(f"  {spec['id']}: {downloaded}/{images_per_class} images")
+                def fetch(job):
+                    url, file, row = job
+                    try:
+                        file.write_bytes(http_get(url))
+                        return row
+                    except Exception as exc:
+                        print(f"    skipped {url}: {exc}")
+                        return None
 
-    if rows:
-        write_header = not manifest_path.exists()
-        with manifest_path.open("a", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(
-                f,
-                fieldnames=[
-                    "class_id",
-                    "taxon_id",
-                    "observation_id",
-                    "license",
-                    "attribution",
-                    "file",
-                ],
-            )
-            if write_header:
-                writer.writeheader()
-            writer.writerows(rows)
+                for row in pool.map(fetch, jobs):
+                    if row:
+                        writer.writerow(row)
+                        seen.add(row["observation_id"])
+                f.flush()
+                page += 1
+                time.sleep(1.0)  # iNaturalist asks API clients to stay near 1 request/second
 
-    return raw_dir
+            print(f"  {spec['id']}: {len(seen)}/{images_per_class} images")
 
 
-def build_stratified_splits(
-    raw_dir: Path,
-    seed: int = 42,
-    train_ratio: float = 0.70,
-    val_ratio: float = 0.15,
-) -> Tuple[List[Tuple[Path, int]], List[Tuple[Path, int]], List[Tuple[Path, int]], List[str]]:
+def build_splits(data_dir: Path, seed: int = 42) -> Tuple[List[Item], List[Item], List[Item], List[str]]:
+    """70/15/15 split, balanced by class and grouped by observer."""
     from PIL import Image
+    from sklearn.model_selection import StratifiedGroupKFold
 
-    rng = random.Random(seed)
     labels = [s["id"] for s in SPECIES_SPECS]
-    train_items: List[Tuple[Path, int]] = []
-    val_items: List[Tuple[Path, int]] = []
-    test_items: List[Tuple[Path, int]] = []
+    items: List[Item] = []
+    observers: List[str] = []
+    for row in read_manifest(data_dir):
+        path = data_dir / row["file"]
+        try:
+            with Image.open(path) as im:
+                im.verify()
+        except Exception:
+            continue
+        items.append((path, labels.index(row["class_id"])))
+        observers.append(row["observer_id"])
 
+    counts = Counter(y for _, y in items)
     for idx, cls_id in enumerate(labels):
-        cls_dir = raw_dir / cls_id
-        if not cls_dir.exists():
-            raise FileNotFoundError(f"Missing class folder: {cls_dir}")
-        valid_imgs = []
-        for p in sorted(cls_dir.glob("*")):
-            if p.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}:
-                continue
-            try:
-                with Image.open(p) as im:
-                    im.verify()
-                valid_imgs.append(p)
-            except Exception:
-                continue
+        if counts[idx] < 20:
+            raise RuntimeError(f"Class '{cls_id}' has only {counts[idx]} valid images (need >= 20).")
 
-        if len(valid_imgs) < 10:
-            raise RuntimeError(f"Class '{cls_id}' has only {len(valid_imgs)} valid images (need >= 10).")
+    # 20 folds of 5% each: 3 for test, 3 for val, 14 for train.
+    folds = StratifiedGroupKFold(n_splits=20, shuffle=True, random_state=seed)
+    fold_of = [0] * len(items)
+    for fold, (_, members) in enumerate(folds.split(items, [y for _, y in items], observers)):
+        for i in members:
+            fold_of[i] = fold
 
-        rng.shuffle(valid_imgs)
-        n = len(valid_imgs)
-        n_train = int(n * train_ratio)
-        n_val = int(n * val_ratio)
+    test = [it for it, fold in zip(items, fold_of) if fold < 3]
+    val = [it for it, fold in zip(items, fold_of) if 3 <= fold < 6]
+    train = [it for it, fold in zip(items, fold_of) if fold >= 6]
+    random.Random(seed).shuffle(train)
 
-        train_items.extend((p, idx) for p in valid_imgs[:n_train])
-        val_items.extend((p, idx) for p in valid_imgs[n_train : n_train + n_val])
-        test_items.extend((p, idx) for p in valid_imgs[n_train + n_val :])
-
-    rng.shuffle(train_items)
-    return train_items, val_items, test_items, labels
+    for name, split in (("train", train), ("val", val), ("test", test)):
+        per_class = Counter(y for _, y in split)
+        missing = [labels[i] for i in range(len(labels)) if per_class[i] == 0]
+        if missing:
+            raise RuntimeError(f"No '{name}' images for {missing}. Increase --images-per-class.")
+        print(f"  {name:5} {len(split):5} images | " + " ".join(f"{labels[i]}={per_class[i]}" for i in range(len(labels))))
+    return train, val, test, labels
 
 
-@dataclass
-class EvalMetrics:
-    accuracy: float
-    macro_f1: float
-    y_true: List[int]
-    y_pred: List[int]
-
-
-def train_one_architecture(
-    arch: str,
-    train_items: Sequence[Tuple[Path, int]],
-    val_items: Sequence[Tuple[Path, int]],
-    test_items: Sequence[Tuple[Path, int]],
-    num_classes: int,
-    epochs: int,
-    batch_size: int,
-    lr: float,
-    device: str,
-):
-    import numpy as np
-    import timm
-    import torch
-    import torch.nn as nn
-    from PIL import Image
-    from sklearn.metrics import accuracy_score, f1_score
-    from torch.utils.data import DataLoader, Dataset
+def make_transforms():
     from torchvision import transforms
 
-    class PathDataset(Dataset):
-        def __init__(self, items, tfm):
-            self.items = items
-            self.tfm = tfm
-
-        def __len__(self):
-            return len(self.items)
-
-        def __getitem__(self, i):
-            p, y = self.items[i]
-            with Image.open(p) as im:
-                x = self.tfm(im.convert("RGB"))
-            return x, y
-
+    to_input = [transforms.ToTensor(), transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD)]
     train_tfm = transforms.Compose(
         [
             transforms.RandomResizedCrop(INPUT_SIZE, scale=(0.75, 1.0)),
             transforms.RandomHorizontalFlip(),
             transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2),
-            transforms.ToTensor(),
-            transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
+            *to_input,
         ]
     )
-    eval_tfm = transforms.Compose(
-        [
-            transforms.Resize(256),
-            transforms.CenterCrop(INPUT_SIZE),
-            transforms.ToTensor(),
-            transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
-        ]
+    # Must show the model the same area as web/js/preprocess.js: the whole centre square.
+    eval_tfm = transforms.Compose([transforms.Resize(INPUT_SIZE), transforms.CenterCrop(INPUT_SIZE), *to_input])
+    return train_tfm, eval_tfm
+
+
+def load_image(path: Path, tfm):
+    from PIL import Image
+
+    with Image.open(path) as im:
+        return tfm(im.convert("RGB"))
+
+
+class PhotoDataset:
+    def __init__(self, items: Sequence[Item], tfm):
+        self.items = items
+        self.tfm = tfm
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, i):
+        path, label = self.items[i]
+        return load_image(path, self.tfm), label
+
+
+def score(y_true: Sequence[int], y_pred: Sequence[int]) -> Tuple[float, float]:
+    from sklearn.metrics import accuracy_score, f1_score
+
+    return float(accuracy_score(y_true, y_pred)), float(f1_score(y_true, y_pred, average="macro"))
+
+
+def predict_torch(model, items: Sequence[Item], tfm, args, device: str) -> List[int]:
+    import torch
+    from torch.utils.data import DataLoader
+
+    loader = DataLoader(PhotoDataset(items, tfm), batch_size=args.batch_size, num_workers=args.workers)
+    model.eval()
+    preds: List[int] = []
+    with torch.no_grad():
+        for xb, _ in loader:
+            preds.extend(model(xb.to(device)).argmax(dim=1).cpu().tolist())
+    return preds
+
+
+def run_fingerprint(args, train_items: Sequence[Item], val_items: Sequence[Item]) -> str:
+    """Identifies the data and settings of a run, so old checkpoints are never mixed in."""
+    settings = [SPECIES_SPECS, args.epochs, args.batch_size, args.lr, args.seed, INPUT_SIZE]
+    files = [[p.name for p, _ in train_items], [p.name for p, _ in val_items]]
+    return hashlib.sha256(json.dumps([settings, files]).encode()).hexdigest()[:16]
+
+
+def train_architecture(arch: str, train_items, val_items, args, device: str, fingerprint: str):
+    """Returns (model with the best-epoch weights, its macro-F1 on val)."""
+    import timm
+    import torch
+    import torch.nn as nn
+    from torch.utils.data import DataLoader
+
+    num_classes = len(SPECIES_SPECS)
+    ckpt_path = args.out_dir / "checkpoints" / f"{arch}.pt"
+    if ckpt_path.exists():
+        ckpt = torch.load(ckpt_path, map_location="cpu")
+        if ckpt["fingerprint"] == fingerprint:
+            print(f"  [{arch}] already trained with these settings, loading {ckpt_path}")
+            model = timm.create_model(arch, pretrained=False, num_classes=num_classes)
+            model.load_state_dict(ckpt["state_dict"])
+            return model.to(device), ckpt["val_macro_f1"]
+
+    train_tfm, eval_tfm = make_transforms()
+    loader = DataLoader(
+        PhotoDataset(train_items, train_tfm), batch_size=args.batch_size, shuffle=True, num_workers=args.workers
     )
-
-    train_loader = DataLoader(PathDataset(train_items, train_tfm), batch_size=batch_size, shuffle=True, num_workers=2)
-    val_loader = DataLoader(PathDataset(val_items, eval_tfm), batch_size=batch_size, shuffle=False, num_workers=2)
-    test_loader = DataLoader(PathDataset(test_items, eval_tfm), batch_size=batch_size, shuffle=False, num_workers=2)
-
     model = timm.create_model(arch, pretrained=True, num_classes=num_classes).to(device)
     criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
 
-    best_val_f1 = -1.0
-    best_state = None
-
-    for epoch in range(1, epochs + 1):
+    y_val = [y for _, y in val_items]
+    best_f1, best_state = -1.0, None
+    for epoch in range(1, args.epochs + 1):
         model.train()
-        for xb, yb in train_loader:
-            xb, yb = xb.to(device), yb.to(device)
+        for xb, yb in loader:
             optimizer.zero_grad()
-            loss = criterion(model(xb), yb)
+            loss = criterion(model(xb.to(device)), yb.to(device))
             loss.backward()
             optimizer.step()
         scheduler.step()
 
-        model.eval()
-        val_true, val_pred = [], []
-        with torch.no_grad():
-            for xb, yb in val_loader:
-                preds = model(xb.to(device)).argmax(dim=1).cpu().tolist()
-                val_true.extend(yb.tolist())
-                val_pred.extend(preds)
-        val_f1 = float(f1_score(val_true, val_pred, average="macro"))
-        val_acc = float(accuracy_score(val_true, val_pred))
-        print(f"  [{arch}] epoch {epoch}/{epochs} | val_acc={val_acc:.4f} val_macro_f1={val_f1:.4f}")
+        val_acc, val_f1 = score(y_val, predict_torch(model, val_items, eval_tfm, args, device))
+        print(f"  [{arch}] epoch {epoch}/{args.epochs} | val_acc={val_acc:.4f} val_macro_f1={val_f1:.4f}", flush=True)
+        if val_f1 > best_f1:
+            best_f1 = val_f1
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
-        if val_f1 > best_val_f1:
-            best_val_f1 = val_f1
-            best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
-
+    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({"fingerprint": fingerprint, "state_dict": best_state, "val_macro_f1": best_f1}, ckpt_path)
     model.load_state_dict(best_state)
-    model.eval()
-
-    test_true, test_pred = [], []
-    with torch.no_grad():
-        for xb, yb in test_loader:
-            preds = model(xb.to(device)).argmax(dim=1).cpu().tolist()
-            test_true.extend(yb.tolist())
-            test_pred.extend(preds)
-
-    metrics = EvalMetrics(
-        accuracy=float(accuracy_score(test_true, test_pred)),
-        macro_f1=float(f1_score(test_true, test_pred, average="macro")),
-        y_true=test_true,
-        y_pred=test_pred,
-    )
-    return model.cpu(), metrics, eval_tfm
+    return model, best_f1
 
 
-def export_and_quantize_onnx(
-    model,
-    val_items: Sequence[Tuple[Path, int]],
-    test_items: Sequence[Tuple[Path, int]],
-    eval_tfm,
-    out_dir: Path,
-) -> Dict[str, object]:
-    import numpy as np
-    import onnxruntime as ort
+def export_fp32(model, out_path: Path) -> None:
     import torch
-    from onnxruntime.quantization import (
-        CalibrationDataReader,
-        QuantFormat,
-        QuantType,
-        quantize_dynamic,
-        quantize_static,
-    )
-    from PIL import Image
-    from sklearn.metrics import accuracy_score, f1_score
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    fp32_path = out_dir / "model_fp32.onnx"
-    int8_path = out_dir / "model_int8.onnx"
-
-    dummy = torch.randn(1, 3, INPUT_SIZE, INPUT_SIZE)
     torch.onnx.export(
-        model,
-        dummy,
-        str(fp32_path),
-        export_params=True,
+        model.cpu().eval(),
+        torch.randn(1, 3, INPUT_SIZE, INPUT_SIZE),
+        str(out_path),
         opset_version=17,
-        do_constant_folding=True,
         input_names=["input"],
         output_names=["logits"],
         dynamic_axes={"input": {0: "batch"}, "logits": {0: "batch"}},
+        # The newer exporter (default since PyTorch 2.9) needs the extra package onnxscript
+        # and puts the weights in a second file, which would make the FP32 size below wrong.
+        dynamo=False,
     )
 
-    class ValCalibrationReader(CalibrationDataReader):
-        def __init__(self, items, input_name: str, limit: int = 120):
-            self.input_name = input_name
-            self.paths = [p for p, _ in items[:limit]]
-            self._idx = 0
 
+def predict_onnx(onnx_path: Path, items: Sequence[Item], tfm):
+    """Runs photos one by one, as the web app does. Returns (probabilities, median ms)."""
+    import numpy as np
+    import onnxruntime as ort
+
+    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    logits, times_ms = [], []
+    for path, _ in items:
+        x = load_image(path, tfm).unsqueeze(0).numpy()
+        t0 = time.perf_counter()
+        logits.append(sess.run(None, {"input": x})[0][0])
+        times_ms.append((time.perf_counter() - t0) * 1000.0)
+    z = np.stack(logits)
+    e = np.exp(z - z.max(axis=1, keepdims=True))
+    return e / e.sum(axis=1, keepdims=True), float(np.median(times_ms))
+
+
+def quantize_weights(fp32_path: Path, out_path: Path, train_items, tfm) -> None:
+    """Stores the weights as INT8, with one scale per channel. The calculation stays in float."""
+    import numpy as np
+    import onnx
+    from onnx import helper, numpy_helper
+
+    model = onnx.load(fp32_path)
+    graph = model.graph
+    initializers = {i.name: i for i in graph.initializer}
+    for node in [n for n in graph.node if n.op_type in ("Conv", "Gemm")]:
+        name = node.input[1]
+        w = numpy_helper.to_array(initializers[name])
+        scale = np.maximum(np.abs(w).reshape(len(w), -1).max(axis=1), 1e-12) / 127
+        q = np.rint(w / scale.reshape(-1, *[1] * (w.ndim - 1))).astype(np.int8)
+        graph.initializer.remove(initializers[name])
+        graph.initializer.append(numpy_helper.from_array(q, f"{name}_int8"))
+        graph.initializer.append(numpy_helper.from_array(scale, f"{name}_scale"))
+        graph.node.insert(0, helper.make_node("DequantizeLinear", [f"{name}_int8", f"{name}_scale"], [name], axis=0))
+    onnx.checker.check_model(model)
+    onnx.save(model, out_path)
+
+
+def quantize_everything(fp32_path: Path, out_path: Path, train_items, tfm) -> None:
+    """Static INT8 for weights and activations, so the calculation is done in INT8 too."""
+    from onnxruntime.quantization import CalibrationDataReader, QuantFormat, QuantType, quantize_static
+
+    # The value ranges must be measured on every class, so take the same number from each.
+    per_class: Dict[int, List[Path]] = defaultdict(list)
+    for path, label in train_items:
+        per_class[label].append(path)
+    photos = iter([p for paths in per_class.values() for p in paths[:20]])
+
+    class Reader(CalibrationDataReader):
         def get_next(self):
-            if self._idx >= len(self.paths):
-                return None
-            p = self.paths[self._idx]
-            self._idx += 1
-            with Image.open(p) as im:
-                arr = eval_tfm(im.convert("RGB")).unsqueeze(0).numpy().astype(np.float32)
-            return {self.input_name: arr}
+            path = next(photos, None)
+            return None if path is None else {"input": load_image(path, tfm).unsqueeze(0).numpy()}
 
-    quant_mode = "static_qdq_int8"
-    try:
-        reader = ValCalibrationReader(val_items, input_name="input")
-        quantize_static(
-            model_input=str(fp32_path),
-            model_output=str(int8_path),
-            calibration_data_reader=reader,
-            quant_format=QuantFormat.QDQ,
-            activation_type=QuantType.QUInt8,
-            weight_type=QuantType.QInt8,
-            per_channel=False,
-        )
-    except Exception as exc:
-        print(f"[WARN] Static QDQ quantization failed ({exc}); falling back to dynamic INT8.")
-        quant_mode = "dynamic_int8"
-        quantize_dynamic(
-            model_input=str(fp32_path),
-            model_output=str(int8_path),
-            weight_type=QuantType.QUInt8,
-        )
-
-    def eval_onnx(onnx_file: Path) -> Tuple[float, float, float, List[int], List[int]]:
-        sess = ort.InferenceSession(str(onnx_file), providers=["CPUExecutionProvider"])
-        in_name = sess.get_inputs()[0].name
-        y_true, y_pred, times_ms = [], [], []
-        for p, y in test_items:
-            with Image.open(p) as im:
-                arr = eval_tfm(im.convert("RGB")).unsqueeze(0).numpy().astype(np.float32)
-            t0 = time.perf_counter()
-            out = sess.run(None, {in_name: arr})[0]
-            times_ms.append((time.perf_counter() - t0) * 1000.0)
-            y_true.append(y)
-            y_pred.append(int(np.argmax(out, axis=1)[0]))
-        return (
-            float(accuracy_score(y_true, y_pred)),
-            float(f1_score(y_true, y_pred, average="macro")),
-            float(np.median(times_ms)),
-            y_true,
-            y_pred,
-        )
-
-    fp32_acc, fp32_f1, fp32_ms, _, _ = eval_onnx(fp32_path)
-    int8_acc, int8_f1, int8_ms, y_true, y_pred = eval_onnx(int8_path)
-
-    return {
-        "quantization": quant_mode,
-        "fp32Path": fp32_path,
-        "int8Path": int8_path,
-        "fp32SizeMb": round(fp32_path.stat().st_size / (1024 * 1024), 2),
-        "int8SizeMb": round(int8_path.stat().st_size / (1024 * 1024), 2),
-        "fp32Accuracy": round(fp32_acc, 4),
-        "fp32MacroF1": round(fp32_f1, 4),
-        "fp32CpuMedianMs": round(fp32_ms, 2),
-        "int8Accuracy": round(int8_acc, 4),
-        "int8MacroF1": round(int8_f1, 4),
-        "int8CpuMedianMs": round(int8_ms, 2),
-        "y_true": y_true,
-        "y_pred": y_pred,
-    }
+    quantize_static(
+        model_input=str(fp32_path),
+        model_output=str(out_path),
+        calibration_data_reader=Reader(),
+        quant_format=QuantFormat.QDQ,
+        activation_type=QuantType.QUInt8,
+        weight_type=QuantType.QInt8,
+        per_channel=True,
+    )
 
 
-def save_confusion_matrix(y_true: List[int], y_pred: List[int], labels: List[str], out_png: Path) -> None:
+# Both are about 4 times smaller than FP32. Full INT8 can also be faster, but small networks with
+# squeeze-and-excite blocks and hard-swish often lose most of their accuracy that way: in a trial
+# run MobileNetV3-Small went from 77% to 11%. So both are made, and val decides which one is used.
+INT8_VARIANTS = {
+    "int8_weights": ("INT8 weights, float activations", quantize_weights),
+    "int8_full": ("INT8 weights and activations", quantize_everything),
+}
+
+
+def save_confusion_matrix(y_true, y_pred, labels: List[str], out_png: Path) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    from sklearn.metrics import ConfusionMatrixDisplay, confusion_matrix
+    from sklearn.metrics import ConfusionMatrixDisplay
 
-    cm = confusion_matrix(y_true, y_pred, labels=list(range(len(labels))))
-    fig, ax = plt.subplots(figsize=(8, 6))
-    disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=labels)
-    disp.plot(ax=ax, cmap="Greens", xticks_rotation=30, colorbar=False)
+    fig, ax = plt.subplots(figsize=(9, 7.5))
+    ConfusionMatrixDisplay.from_predictions(
+        y_true,
+        y_pred,
+        labels=list(range(len(labels))),
+        display_labels=labels,
+        cmap="Greens",
+        xticks_rotation=35,
+        colorbar=False,
+        ax=ax,
+    )
     ax.set_title("EcoWatch Edge AI — INT8 ONNX Confusion Matrix (Test Set)")
     fig.tight_layout()
     fig.savefig(out_png, dpi=160)
@@ -449,116 +482,149 @@ def main():
     parser.add_argument("--out-dir", type=Path, default=Path("artifacts"))
     parser.add_argument("--images-per-class", type=int, default=200)
     parser.add_argument("--skip-download", action="store_true")
+    parser.add_argument("--archs", nargs="+", choices=ARCHITECTURES, default=ARCHITECTURES)
     parser.add_argument("--epochs", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--workers", type=int, default=2, help="image-loading processes")
     args = parser.parse_args()
 
     import torch
+    from sklearn.metrics import precision_recall_fscore_support
 
     torch.manual_seed(args.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Using device: {device}")
+    args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    raw_dir = args.data_dir / "raw"
     if not args.skip_download:
-        raw_dir = download_inaturalist_dataset(args.data_dir, images_per_class=args.images_per_class)
+        download_inaturalist_dataset(args.data_dir, images_per_class=args.images_per_class)
 
-    train_items, val_items, test_items, labels = build_stratified_splits(raw_dir, seed=args.seed)
-    print(f"Dataset split: train={len(train_items)}, val={len(val_items)}, test={len(test_items)}")
+    print("Dataset split (photos by one observer never cross splits):")
+    train_items, val_items, test_items, labels = build_splits(args.data_dir, seed=args.seed)
+    y_test = [y for _, y in test_items]
+    _, eval_tfm = make_transforms()
+    fingerprint = run_fingerprint(args, train_items, val_items)
 
-    summary_rows = []
-    best_arch = None
-    best_bundle = None
-    best_f1 = -1.0
-
-    for arch in ARCHITECTURES:
+    rows = []
+    best_arch, best_model, best_val_f1 = "", None, -1.0
+    for arch in args.archs:
         print(f"\n=== Training {arch} ===")
-        model, metrics, eval_tfm = train_one_architecture(
-            arch=arch,
-            train_items=train_items,
-            val_items=val_items,
-            test_items=test_items,
-            num_classes=len(labels),
-            epochs=args.epochs,
-            batch_size=args.batch_size,
-            lr=args.lr,
-            device=device,
-        )
-        summary_rows.append(
+        model, val_f1 = train_architecture(arch, train_items, val_items, args, device, fingerprint)
+        test_acc, test_f1 = score(y_test, predict_torch(model, test_items, eval_tfm, args, device))
+        rows.append(
             {
                 "architecture": arch,
                 "precision": "pytorch_fp32",
-                "test_accuracy": round(metrics.accuracy, 4),
-                "test_macro_f1": round(metrics.macro_f1, 4),
-                "size_mb": "",
-                "cpu_median_ms": "",
+                "val_macro_f1": round(val_f1, 4),
+                "test_accuracy": round(test_acc, 4),
+                "test_macro_f1": round(test_f1, 4),
             }
         )
-        if metrics.macro_f1 > best_f1:
-            best_f1 = metrics.macro_f1
-            best_arch = arch
-            best_bundle = (model, eval_tfm)
+        # Chosen on val. Choosing on test would make the reported test score too high.
+        if val_f1 > best_val_f1:
+            best_arch, best_model, best_val_f1 = arch, model, val_f1
 
-    print(f"\n=== Exporting & Quantizing Best Architecture: {best_arch} ===")
-    best_model, best_eval_tfm = best_bundle
-    qres = export_and_quantize_onnx(best_model, val_items, test_items, best_eval_tfm, args.out_dir)
+    print(f"\n=== Exporting & quantizing {best_arch} (best macro-F1 on val) ===")
+    fp32_path = args.out_dir / "model_fp32.onnx"
+    int8_path = args.out_dir / "model_int8.onnx"
+    export_fp32(best_model, fp32_path)
 
-    summary_rows.append(
-        {
-            "architecture": best_arch,
-            "precision": "onnx_fp32",
-            "test_accuracy": qres["fp32Accuracy"],
-            "test_macro_f1": qres["fp32MacroF1"],
-            "size_mb": qres["fp32SizeMb"],
-            "cpu_median_ms": qres["fp32CpuMedianMs"],
-        }
+    y_val = [y for _, y in val_items]
+    results = {}
+    best_int8, best_int8_f1, int8_probs = "", -1.0, None
+    with tempfile.TemporaryDirectory() as tmp:
+        for name in ("fp32", *INT8_VARIANTS):
+            path = fp32_path
+            if name in INT8_VARIANTS:
+                path = Path(tmp) / f"{name}.onnx"
+                INT8_VARIANTS[name][1](fp32_path, path, train_items, eval_tfm)
+            val_probs, _ = predict_onnx(path, val_items, eval_tfm)
+            probs, median_ms = predict_onnx(path, test_items, eval_tfm)
+            acc, f1 = score(y_test, probs.argmax(axis=1))
+            results[name] = {
+                "val_macro_f1": round(score(y_val, val_probs.argmax(axis=1))[1], 4),
+                "test_accuracy": round(acc, 4),
+                "test_macro_f1": round(f1, 4),
+                "size_mb": round(path.stat().st_size / (1024 * 1024), 2),
+                "cpu_median_ms": round(median_ms, 2),
+            }
+            rows.append({"architecture": best_arch, "precision": f"onnx_{name}", **results[name]})
+            print(f"  {name:12} " + " ".join(f"{k}={v}" for k, v in results[name].items()), flush=True)
+
+            if name in INT8_VARIANTS and results[name]["val_macro_f1"] > best_int8_f1:
+                best_int8, best_int8_f1, int8_probs = name, results[name]["val_macro_f1"], probs
+                shutil.copyfile(path, int8_path)
+
+    benchmark: Dict[str, object] = {}
+    for prefix, name in (("fp32", "fp32"), ("int8", best_int8)):
+        benchmark.update(
+            {
+                f"{prefix}Accuracy": results[name]["test_accuracy"],
+                f"{prefix}MacroF1": results[name]["test_macro_f1"],
+                f"{prefix}SizeMb": results[name]["size_mb"],
+                f"{prefix}CpuMedianMs": results[name]["cpu_median_ms"],
+            }
+        )
+
+    # The web app answers "uncertain" below the threshold, so also report how often it does
+    # answer and how often those answers are right.
+    y_pred = int8_probs.argmax(axis=1)
+    answered = int8_probs.max(axis=1) >= CONFIDENCE_THRESHOLD
+    correct = y_pred == y_test
+    benchmark["answeredShare"] = round(float(answered.mean()), 4)
+    benchmark["answeredAccuracy"] = round(float(correct[answered].mean()), 4) if answered.any() else None
+    precision, recall, f1, support = precision_recall_fscore_support(
+        y_test, y_pred, labels=list(range(len(labels))), zero_division=0
     )
-    summary_rows.append(
-        {
-            "architecture": best_arch,
-            "precision": qres["quantization"],
-            "test_accuracy": qres["int8Accuracy"],
-            "test_macro_f1": qres["int8MacroF1"],
-            "size_mb": qres["int8SizeMb"],
-            "cpu_median_ms": qres["int8CpuMedianMs"],
+    benchmark["perClass"] = {
+        label: {
+            "precision": round(float(precision[i]), 4),
+            "recall": round(float(recall[i]), 4),
+            "f1": round(float(f1[i]), 4),
+            "testImages": int(support[i]),
         }
-    )
+        for i, label in enumerate(labels)
+    }
 
-    csv_path = args.out_dir / "benchmark_results.csv"
-    with csv_path.open("w", newline="", encoding="utf-8") as f:
+    with (args.out_dir / "benchmark_results.csv").open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(
             f,
-            fieldnames=["architecture", "precision", "test_accuracy", "test_macro_f1", "size_mb", "cpu_median_ms"],
+            fieldnames=[
+                "architecture",
+                "precision",
+                "val_macro_f1",
+                "test_accuracy",
+                "test_macro_f1",
+                "size_mb",
+                "cpu_median_ms",
+            ],
+            restval="",
         )
         writer.writeheader()
-        writer.writerows(summary_rows)
-
-    save_confusion_matrix(qres["y_true"], qres["y_pred"], labels, args.out_dir / "confusion_matrix.png")
+        writer.writerows(rows)
+    save_confusion_matrix(y_test, y_pred, labels, args.out_dir / "confusion_matrix.png")
 
     meta = {
         "modelName": f"EcoWatch-{best_arch}-INT8",
+        # The web app refuses a model that does not match this checksum, so a new label
+        # list can never be used with an old model file (or the other way round).
+        "modelSha256": hashlib.sha256(int8_path.read_bytes()).hexdigest(),
         "architecture": best_arch,
-        "quantization": qres["quantization"],
+        "quantization": INT8_VARIANTS[best_int8][0],
         "inputSize": INPUT_SIZE,
         "labels": labels,
-        "confidenceThreshold": 0.65,
-        "trainedAt": datetime.now(timezone.utc).isoformat(),
+        "confidenceThreshold": CONFIDENCE_THRESHOLD,
+        "trainedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "datasetSplit": {"train": len(train_items), "val": len(val_items), "test": len(test_items)},
-        "benchmark": {
-            "fp32Accuracy": qres["fp32Accuracy"],
-            "fp32MacroF1": qres["fp32MacroF1"],
-            "fp32SizeMb": qres["fp32SizeMb"],
-            "fp32CpuMedianMs": qres["fp32CpuMedianMs"],
-            "int8Accuracy": qres["int8Accuracy"],
-            "int8MacroF1": qres["int8MacroF1"],
-            "int8SizeMb": qres["int8SizeMb"],
-            "int8CpuMedianMs": qres["int8CpuMedianMs"],
-        },
+        "benchmark": benchmark,
     }
     (args.out_dir / "model_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
-    print(f"\nDone! Copy artifacts/model_int8.onnx and artifacts/model_meta.json into web/models/")
+
+    for row in rows:
+        print("  " + " | ".join(f"{k}={v}" for k, v in row.items()))
+    print("\nDone! Copy artifacts/model_int8.onnx and artifacts/model_meta.json into web/models/")
 
 
 if __name__ == "__main__":

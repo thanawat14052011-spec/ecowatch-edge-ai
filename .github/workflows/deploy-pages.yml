@@ -29,6 +29,10 @@ jobs:
       - name: Run automated tests
         run: node --test tests/*.test.mjs
 
+      # The ID changes only when something in web/ changes. See the top of web/sw.js.
+      - name: Stamp build ID into the service worker
+        run: sed -i "s/__BUILD__/$(git rev-parse HEAD:web)/" web/sw.js
+
       - name: Setup Pages
         uses: actions/configure-pages@v5
 

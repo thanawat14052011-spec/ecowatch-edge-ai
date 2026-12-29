@@ -1,8 +1,10 @@
-# Model Artifacts Directory (`web/models/`)
+# โฟลเดอร์โมเดล
 
-โฟลเดอร์นี้สำหรับวางไฟล์โมเดลที่ได้จากการรัน Google Colab (`colab/train_and_quantize.ipynb` หรือ `colab/train_and_quantize.py`):
+วางสองไฟล์นี้ที่ได้จาก `colab/train_and_quantize.ipynb` **พร้อมกันใน commit เดียว**
 
-- `model_int8.onnx` — โมเดลหลังทำ Dynamic/Static INT8 Quantization สำหรับรันในเบราว์เซอร์
-- `model_meta.json` — ข้อมูล metadata ของโมเดล (ชื่อสถาปัตยกรรม, ลำดับ class labels, ขนาด input, ค่า benchmark Accuracy/F1/Size)
+- `model_int8.onnx` โมเดลที่บีบอัดแล้ว
+- `model_meta.json` รายชื่อคลาส เกณฑ์ความมั่นใจ และผลทดสอบ
 
-ตราบใดที่ยังไม่ได้วางไฟล์ทั้งสอง หน้าเว็บจะแสดงสถานะ **รอไฟล์โมเดล `.onnx`** อย่างชัดเจน และเปิดช่องให้เลือกไฟล์ `.onnx` จากเครื่องเพื่อทดสอบได้ทันทีโดยไม่สร้างผลลัพธ์จำลอง
+ทั้งสองไฟล์ต้องมาจากการเทรนรอบเดียวกัน `model_meta.json` เก็บ SHA-256 ของโมเดลไว้ ถ้าไม่ตรงกัน เว็บจะไม่ยอมใช้โมเดลนั้น และ GitHub Actions จะไม่นำขึ้นเว็บ
+
+ถ้ายังไม่มีไฟล์ หน้าเว็บจะแจ้งว่ายังตรวจภาพไม่ได้ และไม่แสดงผลจำลอง
