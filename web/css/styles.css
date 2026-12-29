@@ -635,6 +635,9 @@ path.marker {
 .prose h3 {
   margin-top: 1.75rem;
 }
+.prose .notice {
+  margin-top: 0.75rem;
+}
 .prose .field-pair {
   max-width: 28rem;
 }
